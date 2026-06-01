@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Output (generated xlsx files)
+output/
+
+# Debug / temp files
+docx_dump.txt
+
+# Word temp files
+~$*
+
+# Claude internal
+.claude/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
