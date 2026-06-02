@@ -75,7 +75,7 @@ class SignalDef:
                  resolution: str = "-", accuracy: str = "-",
                  scale_formula: str = "-", scale_factor: str = "-",
                  notes: str = "", bits: Optional[List[BitDef]] = None,
-                 start_byte: int = 0):
+                 start_byte: int = 0, unit: str = ""):
         self.signal_name = signal_name
         self.signal_range = signal_range
         self.resolution = resolution
@@ -85,6 +85,7 @@ class SignalDef:
         self.notes = notes
         self.bits = bits if bits is not None else []
         self.start_byte = start_byte
+        self.unit = unit
 
 
 class MasterEntry:
@@ -226,10 +227,18 @@ def _find_row_with_label(table, label: str, start_row: int = 0, end_row: int = 2
 
 
 def _get_value_col_for_sub_table(table) -> int:
-    """确定子表中数值所在的列（信号名等值的列）"""
-    # 信号名可能在多个列中（合并单元格），需要找到标签行中"信号名"之后第一个非空且值≠"信号名"的列
-    # 通常: col 1-2 是标签列，col 3+ 是值列
-    # 对于14列格式: col 3-7 是左侧值区域, col 8-13 是右侧值区域
+    """确定子表中数值所在的列（信号名等值的列）。
+
+    检测标签区域宽度：遍历标签行（row 6-12），若 col 3 与 col 1 文本相同
+    （即 col 3 也在标签合并区域内），则值从 col 4 开始；否则从 col 3 开始。
+    """
+    for ri in range(6, min(13, len(table.rows))):
+        row = table.rows[ri]
+        if len(row.cells) > 3:
+            c1 = safe_cell_text(row, 1)
+            c3 = safe_cell_text(row, 3)
+            if c1 and c3 and c1 == c3:
+                return 4
     return 3
 
 
@@ -245,7 +254,7 @@ def _find_signal_name_in_table(table) -> str:
         row = rows[ri]
         for ci in range(3, min(len(row.cells), 14)):
             txt = safe_cell_text(row, ci)
-            if txt and txt not in ('信号名', '信号说明', '') and not txt.startswith('版本'):
+            if txt and txt not in ('信号名', '信号名称', '信号说明', '') and not txt.startswith('版本'):
                 # 清理文本（可能含换行符、括号残留）
                 clean = txt.replace('\n', '').replace('\r', '').strip()
                 clean = _clean_param_name(clean)
@@ -265,61 +274,85 @@ def parse_master_table(table) -> Tuple[List[MasterEntry], Dict[str, int], str, s
     source = ""
     destination = ""
 
-    # 先从表头区域提取"源"和"目的"的值（数据行之前）
+    # ---- 从表头区域动态提取"源"和"目的"的值 ----
+    # 扫描标签所在行，取标签右侧第一个不同于标签的单元格作为值
     for ri in range(min(10, len(table.rows))):
         row = table.rows[ri]
         nc = len(row.cells)
-        if nc < 4:
-            continue
-        label = safe_cell_text(row, 1)
-        value = safe_cell_text(row, 3)  # 14列格式中值在 col 3+
-        if '源' in label and '来' not in label and not source:
-            source = value
-        elif '目的' in label and not destination:
-            destination = value
+        for ci in range(min(nc, 8)):
+            label = safe_cell_text(row, ci)
+            if not label:
+                continue
+            # 源（排除"来源"）
+            if '源' in label and '来' not in label and not source:
+                for cj in range(ci + 1, min(nc, 13)):
+                    val = safe_cell_text(row, cj)
+                    if val and val != label:
+                        source = val
+                        break
+            # 目的／目标
+            if ('目的' in label or '目标' in label) and not destination:
+                for cj in range(ci + 1, min(nc, 13)):
+                    val = safe_cell_text(row, cj)
+                    if val and val != label:
+                        destination = val
+                        break
 
-    # 查找数据行起始位置（含"字节"表头行的下一行）
+    # ---- 从表头行动态检测字节列和信号名列 ----
     header_row = _find_row_with_label(table, '字节', 0, 15)
     if header_row < 0:
         header_row = 9  # 回退到固定位置
 
+    hdr_nc = len(table.rows[header_row].cells)
+    byte_pairs = []  # [(byte_col, sig_col), ...]
+    for ci in range(hdr_nc):
+        # 跳过已被合并单元格覆盖的相邻"字节"列（间距 ≤2 视为合并残留）
+        if byte_pairs and ci - byte_pairs[-1][0] <= 2:
+            continue
+        hdr_text = safe_cell_text(table.rows[header_row], ci)
+        if '字节' in hdr_text:
+            # 在右侧 1~4 列内找"信号名"列
+            sig_col = -1
+            for cj in range(ci + 1, min(ci + 5, hdr_nc)):
+                if '信号名' in safe_cell_text(table.rows[header_row], cj):
+                    sig_col = cj
+                    break
+            if sig_col >= 0:
+                byte_pairs.append((ci, sig_col))
+
+    if not byte_pairs:
+        # 兜底：至少有一个左侧 (0, 1) 对
+        byte_pairs = [(0, 1)]
+
     data_start = header_row + 1
 
-    # 查找数据结束位置（"备注"行之前）
-    notes_row = _find_row_with_label(table, '备注', data_start, len(table.rows))
-    if notes_row < 0:
-        notes_row = len(table.rows)
+    # 查找数据结束位置（第一列含"备注"/"附注"的行之前）
+    notes_row = len(table.rows)
+    for ri in range(data_start, len(table.rows)):
+        first_text = safe_cell_text(table.rows[ri], 0)
+        if '备注' in first_text or '附注' in first_text:
+            notes_row = ri
+            break
 
+    # ---- 按动态检测的列对解析数据行 ----
     for ri in range(data_start, notes_row):
         row = table.rows[ri]
         nc = len(row.cells)
 
-        # 左侧数据: col 0=字节, col 1=信号名, col 3=信号说明
-        if nc > 3:
-            byte_str = safe_cell_text(row, 0)
-            sig_name = safe_cell_text(row, 1)
-            desc = safe_cell_text(row, 3)
+        for byte_col, sig_col in byte_pairs:
+            if nc <= byte_col:
+                continue
+            byte_str = safe_cell_text(row, byte_col)
+            sig_name = safe_cell_text(row, sig_col) if nc > sig_col else ""
             if byte_str and sig_name and byte_str.isdigit():
                 bn = int(byte_str)
                 # 提取子表引用（如"表1-5-2-1"）
+                desc = safe_cell_text(row, sig_col + 1) if nc > sig_col + 1 else ""
                 ref_match = re.search(r'表[\d\-]+', desc)
                 ref = ref_match.group(0) if ref_match else ""
                 entries.append(MasterEntry(bn, sig_name, desc, ref))
                 if sig_name not in byte_map:
                     byte_map[sig_name] = bn
-
-        # 右侧数据: col 7=字节, col 8=信号名, col 10=信号说明
-        if nc > 10:
-            byte_str_r = safe_cell_text(row, 7)
-            sig_name_r = safe_cell_text(row, 8)
-            desc_r = safe_cell_text(row, 10)
-            if byte_str_r and sig_name_r and byte_str_r.isdigit():
-                bn = int(byte_str_r)
-                ref_match = re.search(r'表[\d\-]+', desc_r)
-                ref = ref_match.group(0) if ref_match else ""
-                entries.append(MasterEntry(bn, sig_name_r, desc_r, ref))
-                if sig_name_r not in byte_map:
-                    byte_map[sig_name_r] = bn
 
     log.info("总表: 解析 %d 条字节-信号映射", len(entries))
     return entries, byte_map, source, destination
@@ -340,6 +373,7 @@ def parse_sub_table_metadata(table, table_index: int) -> Optional[SignalDef]:
     accuracy = "-"
     scale_formula = "-"
     scale_factor = "-"
+    unit = ""  # 显式单位（优先于从信号范围中提取的单位）
 
     # 先尝试从表头区域提取信号名
     signal_name = _find_signal_name_in_table(table)
@@ -363,6 +397,8 @@ def parse_sub_table_metadata(table, table_index: int) -> Optional[SignalDef]:
             scale_formula = safe_cell_text(row, val_col) or "-"
         elif '比例系数' in label_text:
             scale_factor = safe_cell_text(row, val_col) or "-"
+        elif '单位' in label_text and '源单位' not in label_text and '目标单位' not in label_text and '总师单位' not in label_text:
+            unit = safe_cell_text(row, val_col) or ""
 
     if not signal_name:
         log.warning("表 %d: 未找到信号名（可能被删除线标记），跳过", table_index)
@@ -375,6 +411,7 @@ def parse_sub_table_metadata(table, table_index: int) -> Optional[SignalDef]:
         accuracy=accuracy,
         scale_formula=scale_formula,
         scale_factor=scale_factor,
+        unit=unit,
     )
 
 
@@ -430,8 +467,14 @@ def find_bit_section(table):
         bit_positions.append((1, 4))
         # 右: bit_label=col 8, desc=col 11
         bit_positions.append((8, 11))
+    elif nc == 13:
+        # 13列格式：左半 (bits 0-7) + 右半 (bits 8-15)
+        # 左: bit_label=col 1, desc=col 3
+        bit_positions.append((1, 3))
+        # 右: bit_label=col 7, desc=col 9
+        bit_positions.append((7, 9))
     elif nc >= 11:
-        # 11列格式：单个位块
+        # 11-12列格式：单个位块
         # bit_label=col 1, desc=col 3 (也可能在 col 3-10 都是合并的描述)
         bit_positions.append((1, 3))
     else:
@@ -517,6 +560,9 @@ def parse_numeric_signal(signal: SignalDef, table, bit_section) -> List[ParamRow
 
     # 解析信号范围
     range_lower, range_upper, unit = parse_range(signal.signal_range)
+    # 若表中显式指定了单位，优先使用
+    if signal.unit:
+        unit = signal.unit
 
     # 解析比例尺公式
     lsb_val, offset = parse_scale_formula(signal.scale_formula, signal.scale_factor)
@@ -572,6 +618,9 @@ def parse_boolean_signal(signal: SignalDef, table, bit_section) -> List[ParamRow
         log.warning("  '%s': 未找到位定义", signal.signal_name)
         return []
 
+    # 按位号排序（左右两侧交替收集的位需要排序后才能正确连续分组）
+    bits.sort(key=lambda b: b.bit_num)
+
     # 使用分组+分类逻辑（复用原有算法）
     return classify_bits_from_list(bits, signal.signal_name, signal.start_byte)
 
@@ -607,72 +656,59 @@ def _normalize_delimiters(s: str) -> str:
     # 数学符号
     s = s.replace('−', '-')   # 数学减号
     s = s.replace('–', '-')   # en dash
-    # 处理 "0-正常" 或 "0：正常" 两种模式
+    s = s.replace('—', '-')   # em dash
     return s
 
 
 def extract_boolean_parts(desc: str) -> Tuple[str, str]:
     """从布尔位描述中提取参数名称和状态描述。
 
-    支持格式:
-      "前轮转弯使能，0-禁止，1-使能"
-      "前轮转弯使能：0-禁止；1-使能"
-      "前轮转弯使能:0-禁止;1-使能"
-      "机电接口单元... 0：正常  1：故障"
-      "全机余油量数据有效性（0：无效，1：有效）"   ← 全角括号
-      "结冰探测器故障(0:正常,1:故障)"             ← 半角括号
-    Returns (参数名称, "0：状态1\n1：状态2")
+    通过查找独立的 0：/1：标记来定位定义边界：
+      - 名称 = 第一个 0：/1：标记（或其前方开括号）之前的内容
+      - 定义 = 0：状态0 换行 1：状态1（始终 0 在前）
+
+    支持格式: 括号/逗号/空格分隔、紧凑格式、状态顺序反转等。
     """
-    d = _normalize_delimiters(desc)
+    d = desc.strip().replace('\n', '').replace('\r', '')
+    d = _normalize_delimiters(d)
 
-    # 通用匹配: 找到 "name DELIM 0 SEP state0 DELIM 1 SEP state1" 模式
-    # DELIM 含 , ; : (   — 其中 ( 来自全角括号归一化后的残留
-    m = re.match(
-        r'^(.+?)[(,;:]\s*([01])\s*[-–—:]\s*(.+?)[(,;:]\s*([01])\s*[-–—:]\s*(.+)$',
-        d
-    )
-    if m:
-        name = m.group(1).strip().rstrip('()（）/\\')
-        state0 = m.group(3).strip().rstrip(')）')
-        state1 = m.group(5).strip().rstrip(')）')
+    # 查找所有独立的 0: 和 1: 标记（含 0- / 1- 变体）
+    zero_matches = [(m.start(), m.end()) for m in re.finditer(r'(?<!\d)0[-:]', d)]
+    one_matches = [(m.start(), m.end()) for m in re.finditer(r'(?<!\d)1[-:]', d)]
+
+    if not zero_matches and not one_matches:
+        return d, ""
+
+    all_markers = sorted(zero_matches + one_matches, key=lambda x: x[0])
+
+    # 定义起始位置：第一个标记；若其紧前方是开括号，则括号为起始
+    def_start = all_markers[0][0]
+    prefix = d[:def_start]
+    paren_match = re.search(r'[（(][^)）]*$', prefix)
+    if paren_match:
+        def_start = paren_match.start()
+
+    # 提取名称
+    name = d[:def_start].strip()
+    name = name.rstrip(',;:，；：()（）/\\（(').strip()
+
+    # 提取指定标记后的状态文本（到下一个标记、闭括号或结尾为止）
+    def _extract_state(start_pos: int) -> str:
+        text = d[start_pos:]
+        end_m = re.search(r'(?<!\d)[01][-:]|[)）]', text)
+        if end_m:
+            return text[:end_m.start()].strip().rstrip(',;:，；：, ').strip()
+        return text.strip().rstrip(',;:，；：, ').strip()
+
+    state0 = ""
+    state1 = ""
+    for start, end in zero_matches:
+        state0 = _extract_state(end)
+    for start, end in one_matches:
+        state1 = _extract_state(end)
+
+    if state0 or state1:
         return name, f"0：{state0}\n1：{state1}"
-
-    # 枚举模式: "name DELIM 00：X DELIM 11：Y"（DELIM 含左括号）
-    m = re.match(
-        r'^(.+?)[(,;:]\s*(\d{2,})[：:](.+?)[(,;:]\s*(\d{2,})[：:](.+)$',
-        d
-    )
-    if m:
-        name = m.group(1).strip().rstrip('()（）/\\')
-        code0 = m.group(2)
-        state0 = m.group(3).strip().rstrip(')）')
-        code1 = m.group(4)
-        state1 = m.group(5).strip().rstrip(')）')
-        return name, f"{code0}：{state0}\n{code1}：{state1}"
-
-    # 空格分隔模式: "name  0：X  1：Y"
-    m = re.match(r'^(.+?)\s{2,}([01])[：:](.+)', d)
-    if m:
-        name = m.group(1).strip().rstrip('()（）/\\')
-        rest = d[len(name):].strip()
-        state_text = re.sub(r'[(,;：；:]\s*', '\n', rest)
-        state_text = re.sub(r'\s{2,}', '\n', state_text)
-        state_text = re.sub(r'([01])[：:]', r'\1：', state_text)
-        state_text = state_text.rstrip(')）')
-        return name, state_text
-
-    # 空格分隔 + 多位数码模式: "发动机转速有效性标记  00：无效  11：有效"
-    m = re.match(
-        r'^(.+?)\s{2,}(\d{2,})[：:](.+?)\s{2,}(\d{2,})[：:](.+)$',
-        d
-    )
-    if m:
-        name = m.group(1).strip().rstrip('()（）/\\')
-        code0 = m.group(2)
-        state0 = m.group(3).strip().rstrip(')）')
-        code1 = m.group(4)
-        state1 = m.group(5).strip().rstrip(')）')
-        return name, f"{code0}：{state0}\n{code1}：{state1}"
 
     return d, ""
 
@@ -702,6 +738,9 @@ def extract_enum_name(desc: str) -> Tuple[str, str]:
         prefix = d[:colon_m.start()].strip()
         # 如果冒号前以 2+ 位数结尾，则是 "00:无效" 格式（留给方案 2）
         if not re.search(r'\d{2,}$', prefix) and prefix:
+            # 但如果前缀看起来像编码（纯数字+可选字母后缀如 00H/FFH），则不是名称
+            if re.match(r'^\d{2,}[A-Za-z]*$', prefix):
+                return "", _restore_fullwidth_colon(d)
             name = prefix.rstrip(',;:，；：()（）/\\').strip()
             codes = d[colon_m.end():].strip().rstrip(')）').strip()
             if name:
@@ -733,8 +772,15 @@ def extract_enum_name(desc: str) -> Tuple[str, str]:
 
 
 def _restore_fullwidth_colon(text: str) -> str:
-    """将 ASCII 冒号转回全角（美观显示）"""
-    return re.sub(r'(\d):', r'\1：', text)
+    """将编码-标签之间的分隔符统一转为全角冒号（美观显示）。
+
+    处理 ASCII 冒号、各类连字符（- — – −）及十六进制编码后缀（00H:）→ 全角冒号。
+    仅转换编码后的分隔符，避免误伤标签内的短横。
+    """
+    text = re.sub(r'(\d):', r'\1：', text)
+    text = re.sub(r'([0-9A-Fa-f]{2,}H?):', r'\1：', text)
+    text = re.sub(r'(\d{2,})[-—–−]', r'\1：', text)
+    return text
 
 
 def _clean_param_name(text: str) -> str:
@@ -753,18 +799,45 @@ def _clean_param_name(text: str) -> str:
 
 
 def _count_enum_states(value_def: str) -> int:
-    """从枚举值定义中统计状态数量。"""
-    codes = re.findall(r'(\d{2,})[：:]', value_def)
+    """从枚举值定义中统计状态数量。支持纯数字及十六进制编码（00H, FFH）。"""
+    codes = re.findall(r'([0-9A-Fa-f]{2,}H?)[：:]', value_def)
     if codes:
         return len(set(codes))
     return 0
 
 
 def _format_enum_notes(value_def: str) -> str:
-    """将枚举值定义格式化为备注文本（换行分隔）。"""
-    text = re.sub(r'[，,]\s*', '\n', value_def)
-    text = re.sub(r'\s+(?=\d{2,}[：:])', '\n', text)
-    return text.strip().rstrip(')）')
+    """将枚举值定义格式化为备注文本（每行一个 编码：标签 对）。
+
+    示例: "00：无效，10：有效" 或 "00000-地面等待,00001-驶入"
+       → "00：无效\\n10：有效" 或 "00000：地面等待\\n00001：驶入"
+    """
+    text = value_def.strip().rstrip(')）')
+
+    # 按常见分隔符拆分为独立项
+    text = re.sub(r'[，,；;]\s*', '\n', text)
+
+    # 多个空格分隔的编码对 → 换行
+    # 适用于 "00：0  01：1"（有冒号）和 "01  地检模式  10  任务模式"（无冒号）
+    text = re.sub(r'\s{2,}(?=\d{2,})', '\n', text)
+
+    # 处理紧凑格式：在编码前缺少分隔符处插入换行
+    # 如 "00：无效10：有效" → "00：无效\n10：有效"
+    text = re.sub(r'(?<=[^\d\s\n])(\d{2,}：)', r'\n\1', text)
+
+    # 清理每行，统一格式为 编码：标签
+    lines = []
+    for line in text.split('\n'):
+        line = line.strip()
+        if not line:
+            continue
+        # 如果编码后是空格而非冒号，替换为首个空格 → 全角冒号
+        # "01  地检模式" → "01：地检模式"
+        if '：' not in line and ':' not in line:
+            line = re.sub(r'^(\d{2,})\s+', r'\1：', line)
+        lines.append(line)
+
+    return '\n'.join(lines)
 
 
 def _find_matching_signal(signal_name: str, byte_map: Dict[str, int]) -> int:
@@ -787,7 +860,38 @@ def _find_matching_signal(signal_name: str, byte_map: Dict[str, int]) -> int:
         if clean_name in clean_key or clean_key in clean_name:
             return val
 
+    # 字符序列相似度匹配（处理名称中间插入/删除字符的情况，如"SSPC供电故障5" vs "SSPC单路供电故障5"）
+    best_ratio = 0.0
+    best_val = 0
+    for key, val in byte_map.items():
+        clean_key = key.replace('\n', '').replace('\r', '').strip()
+        if len(clean_name) < 3 or len(clean_key) < 3:
+            continue
+        ratio = _char_similarity(clean_name, clean_key)
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_val = val
+    if best_ratio >= 0.75:
+        return best_val
+
     return 0
+
+
+def _char_similarity(a: str, b: str) -> float:
+    """计算两个字符串的字符级相似度（基于最长公共子序列）。"""
+    m, n = len(a), len(b)
+    if m == 0 or n == 0:
+        return 0.0
+    # 动态规划求最长公共子序列长度
+    dp = [[0] * (n + 1) for _ in range(m + 1)]
+    for i in range(1, m + 1):
+        for j in range(1, n + 1):
+            if a[i - 1] == b[j - 1]:
+                dp[i][j] = dp[i - 1][j - 1] + 1
+            else:
+                dp[i][j] = max(dp[i - 1][j], dp[i][j - 1])
+    lcs_len = dp[m][n]
+    return (2.0 * lcs_len) / (m + n)
 
 
 def classify_bits_from_list(bits: List[BitDef], signal_name: str, start_byte: int) -> List[ParamRow]:
@@ -804,7 +908,7 @@ def classify_bits_from_list(bits: List[BitDef], signal_name: str, start_byte: in
     if len(non_reserved_descs) >= 4 and len(set(non_reserved_descs)) == 1:
         # 多个相同描述的非备用位 → 可能是枚举（如所有位都是同一个2-bit枚举）
         desc = non_reserved_descs[0]
-        if re.search(r'\d{2,}[：:–—-]', desc):
+        if re.search(r'\d{2,}[A-Za-z]*[：:–—-]', desc):
             pass  # 让枚举分组处理
         else:
             # 真正数值型（所有位相同），这在布尔表中不应出现
@@ -1281,6 +1385,45 @@ def write_params_to_sheet(ws, params: List[ParamRow]):
                     cell.alignment = left_align
 
 
+def _write_toc_sheet(wb, sheet_names: List[str], styles):
+    """创建目录工作表（最前面），每行一个带超链接的 sheet 名，点击跳转。"""
+    _, header_font, _, _, data_font = styles
+
+    ws = wb.create_sheet(title="目录", index=0)
+    ws.column_dimensions['A'].width = 8
+    ws.column_dimensions['B'].width = 40
+
+    title_font = Font(name='等线', size=14, bold=True)
+    header_align = Alignment(horizontal='center', vertical='center')
+    left_align = Alignment(horizontal='left', vertical='center')
+
+    # 标题行
+    ws.cell(row=1, column=1, value="序号").font = header_font
+    ws.cell(row=1, column=1).alignment = header_align
+    ws.cell(row=1, column=2, value="工作表").font = header_font
+    ws.cell(row=1, column=2).alignment = header_align
+
+    for i, sname in enumerate(sheet_names):
+        row_idx = 2 + i
+        ws.cell(row=row_idx, column=1, value=i + 1).font = data_font
+        ws.cell(row=row_idx, column=1).alignment = header_align
+
+        cell = ws.cell(row=row_idx, column=2, value=sname)
+        cell.font = Font(name='等线', size=11, underline='single', color='0563C1')
+        cell.alignment = left_align
+        # 超链接：点击跳转到目标 sheet 的 A1
+        cell.hyperlink = f"#{sname}!A1"
+
+
+def _write_return_link(ws, row_idx: int, styles):
+    """在指定行写入"返回目录"超链接。"""
+    _, _, _, _, data_font = styles
+    cell = ws.cell(row=row_idx, column=1, value="← 返回目录")
+    cell.font = Font(name='等线', size=10, underline='single', color='0563C1')
+    cell.alignment = Alignment(horizontal='left', vertical='center')
+    cell.hyperlink = "#目录!A1"
+
+
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
@@ -1365,6 +1508,19 @@ def main(docx_path: str, template_path: str, output_path: str):
         write_params_to_sheet(ws, params)
         log.info("子表 '%s': %d 个参数 (起始字节=%d)",
                  uniq_name, len(params), params[0].start_byte if params else 0)
+
+    # ---- 目录 sheet + 返回链接 ----
+    # 收集所有 sheet 名（目录自身除外）
+    all_sheet_names = [master_name] + unique_names
+    _write_toc_sheet(wb, all_sheet_names, styles)
+
+    # 为每个子表添加"返回目录"链接
+    for sname in all_sheet_names:
+        ws = wb[sname]
+        # 找到最后一个已用行，在其后两行添加返回链接
+        last_row = ws.max_row
+        return_row = last_row + 2
+        _write_return_link(ws, return_row, styles)
 
     # 5. 保存
     os.makedirs(os.path.dirname(output_path) or '.', exist_ok=True)
